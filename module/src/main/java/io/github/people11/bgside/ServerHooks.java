@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -64,6 +65,10 @@ final class ServerHooks {
      * (Consumer / ToBooleanFunction) so {@link H#method} would refuse it as ambiguous.
      */
     private static volatile Method forAllWindows;
+    /** {@code WindowContainer.forAllActivities} has six overloads, Consumer / Predicate sharing an arity. */
+    private static volatile Method forAllActivitiesMethod;
+    /** Package-private on {@code ActivityRecord}; used to pre-hide a task that is about to be launched. */
+    private static volatile Method setVisibilityMethod;
     /** {@code OplusMirageWindowManagerService$8} is R8-numbered; re-resolving it per restore was wasted work. */
     private static volatile Constructor<?> syncMoveCtor;
     private static volatile Class<?> flexibleUtilsClass;
@@ -240,7 +245,7 @@ final class ServerHooks {
                 String pkg = intent.getComponent().getPackageName();
                 // shortcut: matches by package only, so a clone app's launch also ends the hang.
                 for (var e : hung.entrySet()) {
-                    if (e.getValue().moved && pkg.equals(e.getValue().pkg)) leaveHang(e.getKey(), "launched from home");
+                    if (pkg.equals(e.getValue().pkg) && isHungHere(e.getKey())) leaveHang(e.getKey(), "launched from home");
                 }
                 return false;
             }, null));
@@ -248,8 +253,7 @@ final class ServerHooks {
             step("launch from recents", () -> H.hook(supervisor, "startActivityFromRecents", a -> {
                 if (hung.isEmpty()) return false;
                 int id = a.getInt(3);
-                Hang h = hung.get(id);
-                if (h != null && h.moved && !restoring.contains(id)) leaveHang(id, "launched from recents");
+                if (!restoring.contains(id) && isHungHere(id)) leaveHang(id, "launched from recents");
                 return false;
             }, null));
 
@@ -261,7 +265,8 @@ final class ServerHooks {
                 Hang h = hung.get(id);
                 if (!unhang(id, "bubble removed")) return false;
                 handler.post(() -> {
-                    if (isTaskOnDisplay(id, h.display)) moveBack(id);
+                    // Not a launch: the bubble was dismissed, so the task goes back hidden.
+                    if (isTaskOnDisplay(id, h.display)) moveBack(id, false);
                 });
                 return false;
             }, null));
@@ -305,8 +310,16 @@ final class ServerHooks {
         }
     }
 
+    /** For a start from home / recents, which brings the task to front right after the move back. */
     private static void leaveHang(int taskId, String why) {
-        moveBack(taskId);
+        // This runs as the launcher (or the injected caller): surface placement inside the move checks the
+        // caller's WAKE_LOCK and fails, so let WM see the real identity.
+        long ident = Binder.clearCallingIdentity();
+        try {
+            moveBack(taskId, true);
+        } finally {
+            Binder.restoreCallingIdentity(ident);
+        }
         unhang(taskId, why);
     }
 
@@ -453,6 +466,15 @@ final class ServerHooks {
         }
     }
 
+    /**
+     * Moved and still on its own display. The system may already have pulled the task back (the stock restore
+     * does it for the bubble tap), and moving / hiding it a second time leaves it hidden and unfocused.
+     */
+    private static boolean isHungHere(int taskId) {
+        Hang h = hung.get(taskId);
+        return h != null && h.moved && isTaskOnDisplay(taskId, h.display);
+    }
+
     /** Drops the frame-rate pin a stale entry still holds, and its keep-alive display. */
     private static void releaseHang(Hang h) {
         releaseHang(h, RELEASE_DELAY_MS);
@@ -566,8 +588,17 @@ final class ServerHooks {
         }
     }
 
-    /** Back to display 0 as a plain hidden full-screen background task (what Mirage's move-in used to leave). */
-    private static void moveBack(int taskId) {
+    /**
+     * Back to display 0 as a plain hidden full-screen background task (what Mirage's move-in used to leave).
+     *
+     * @param launching hide the activities first, so Mirage's {@code makeInvisible()} is a no-op: it queues a
+     *                  stop for the still-RESUMED activity and the start never takes it back
+     *                  ({@code resumeTopActivity} returns early for a resumed top), so the next idle would stop
+     *                  it. Whether media kept playing then depended on the launch transition winning the race.
+     */
+    private static void moveBack(int taskId, boolean launching) {
+        // Outside the WM lock: a method lookup must not extend the hold.
+        if (launching) resolveHideMethods();
         Class<?> utils;
         Class<?> fwms;
         try {
@@ -595,11 +626,60 @@ final class ServerHooks {
                     Object fwmsService = H.callStatic(fwms, "getInstance", (Object) null);
                     H.call(H.call(fwmsService, "getFlexibleTaskController"), "resetFlexibleTaskToFullScreen", task);
                 }
+                if (task != null && launching) hideActivities(task);
             }
         } catch (Throwable t) {
-            Log.e(TAG, "flexible reset for task " + taskId + " failed", t);
+            Log.e(TAG, "flexible reset / hide for task " + taskId + " failed", t);
         }
         moveSync(taskId, Display.DEFAULT_DISPLAY);
+    }
+
+    /**
+     * Mark the task's visible activities invisible before Mirage moves it: the move to display 0 runs
+     * {@code forAllActivities(makeInvisible + commitVisibility(false))}, so doing it here turns that into a no-op
+     * instead of queueing a stop for the activity the launch is about to resume again.
+     */
+    private static void hideActivities(Object task) {
+        Method hide = setVisibilityMethod;
+        Method forAll = forAllActivitiesMethod;
+        // Resolution already failed once: move without it rather than skipping the whole move.
+        if (hide == null || forAll == null) return;
+        try {
+            forAll.invoke(task, (Consumer<Object>) r -> {
+                try {
+                    if (H.<Boolean>get(r, "mVisibleRequested")) hide.invoke(r, false);
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "hide before moving the task failed", t);
+        }
+    }
+
+    /** Bound once outside the WM lock; {@code setVisibility} is package-private, hence setAccessible. */
+    private static void resolveHideMethods() {
+        if (setVisibilityMethod == null) {
+            try {
+                Method m = loader.loadClass("com.android.server.wm.ActivityRecord")
+                        .getDeclaredMethod("setVisibility", boolean.class);
+                m.setAccessible(true);
+                setVisibilityMethod = m;
+            } catch (ReflectiveOperationException e) {
+                Log.e(TAG, "ActivityRecord.setVisibility unavailable", e);
+            }
+        }
+        if (forAllActivitiesMethod == null) {
+            try {
+                // Consumer / Predicate overloads share an arity: bind by parameter type.
+                Method m = loader.loadClass("com.android.server.wm.WindowContainer")
+                        .getDeclaredMethod("forAllActivities", Consumer.class);
+                m.setAccessible(true);
+                forAllActivitiesMethod = m;
+            } catch (ReflectiveOperationException e) {
+                Log.e(TAG, "WindowContainer.forAllActivities(Consumer) unavailable", e);
+            }
+        }
     }
 
     /** Mirage's move, run synchronously; moving to display 0 it hides the task first. */
