@@ -77,6 +77,13 @@ final class ServerHooks {
     private static volatile Method forAllActivitiesMethod;
     /** Package-private on {@code ActivityRecord}; used to pre-hide a task that is about to be launched. */
     private static volatile Method setVisibilityMethod;
+    /**
+     * ColorOS 17 added {@code resetFlexibleTaskToFullScreen(Task, int flag)} next to the {@code (Task)} one, so
+     * the name is ambiguous and {@link H#call} refuses it. Bound by arity, once.
+     */
+    private static volatile Method resetToFullScreenMethod;
+    /** 1 for {@code (Task)}, 2 for {@code (Task, flag)}; -1 while unresolved. */
+    private static volatile int resetToFullScreenArgc = -1;
     /** {@code OplusMirageWindowManagerService$8} is R8-numbered; re-resolving it per restore was wasted work. */
     private static volatile Constructor<?> syncMoveCtor;
     private static volatile Class<?> flexibleUtilsClass;
@@ -659,17 +666,56 @@ final class ServerHooks {
             Object root = rootWindowContainer();
             synchronized (globalLock()) {
                 Object task = H.method(root.getClass(), "anyTaskForId", 1).invoke(root, taskId);
-                // 4 overloads (ActivityOptions/WindowContainer/Task/TaskInfo): bind by the task's own type.
-                if (task != null && (boolean) utils.getMethod("isFlexibleTaskAndHasCaption", task.getClass()).invoke(null, task)) {
-                    Object fwmsService = H.callStatic(fwms, "getInstance", (Object) null);
-                    H.call(H.call(fwmsService, "getFlexibleTaskController"), "resetFlexibleTaskToFullScreen", task);
+                if (task != null) {
+                    // 4 overloads (ActivityOptions/WindowContainer/Task/TaskInfo): bind by the task's own type.
+                    try {
+                        if ((boolean) utils.getMethod("isFlexibleTaskAndHasCaption", task.getClass()).invoke(null, task)) {
+                            Object fwmsService = H.callStatic(fwms, "getInstance", (Object) null);
+                            resetFlexibleTaskToFullScreen(H.call(fwmsService, "getFlexibleTaskController"), task);
+                        }
+                    } catch (Throwable t) {
+                        // Its own catch: a failed reset must not skip the pre-hide, which is what keeps the
+                        // launch from queueing a stop on the still-RESUMED activity.
+                        Log.e(TAG, "flexible reset for task " + taskId + " failed", t);
+                    }
+                    if (launching) hideActivities(task);
                 }
-                if (task != null && launching) hideActivities(task);
             }
         } catch (Throwable t) {
-            Log.e(TAG, "flexible reset / hide for task " + taskId + " failed", t);
+            Log.e(TAG, "move back of task " + taskId + " failed", t);
         }
         moveSync(taskId, Display.DEFAULT_DISPLAY);
+    }
+
+    /**
+     * Reset a flexible task to full screen: caption released, crop and rounding cleared, matrix and position back
+     * to identity, then {@code resize(null, ...)} so it fills the display again. Without it a task that comes back
+     * from the bubble keeps the mini-window transform and shows up at bubble size on the main screen.
+     *
+     * <p>Bound by arity: on ColorOS 17 {@code H.call} throws "ambiguous" for this name, and because that throw used
+     * to sit in the same try as everything else, the reset never ran once and the pre-hide was skipped with it.
+     */
+    private static void resetFlexibleTaskToFullScreen(Object controller, Object task) throws ReflectiveOperationException {
+        Method m = resetToFullScreenMethod;
+        int argc = resetToFullScreenArgc;
+        if (m == null) {
+            Class<?> c = controller.getClass();
+            try {
+                m = H.method(c, "resetFlexibleTaskToFullScreen", 1);
+                argc = 1;
+            } catch (RuntimeException e) {
+                // No one-argument overload on this ROM: the two-argument one forwards to flag = 0 as well.
+                m = H.method(c, "resetFlexibleTaskToFullScreen", 2);
+                argc = 2;
+            }
+            resetToFullScreenMethod = m;
+            resetToFullScreenArgc = argc;
+        }
+        if (argc == 2) {
+            m.invoke(controller, task, 0);
+        } else {
+            m.invoke(controller, task);
+        }
     }
 
     /**
