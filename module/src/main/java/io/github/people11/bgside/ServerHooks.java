@@ -68,11 +68,6 @@ final class ServerHooks {
      */
     private static int frontUid = -1;
     private static final Object fpsLock = new Object();
-    /**
-     * Resolved once, outside the WM lock: {@code forAllWindows} has two overloads with the same arity
-     * (Consumer / ToBooleanFunction) so {@link H#method} would refuse it as ambiguous.
-     */
-    private static volatile Method forAllWindows;
     /** {@code WindowContainer.forAllActivities} has six overloads, Consumer / Predicate sharing an arity. */
     private static volatile Method forAllActivitiesMethod;
     /** Package-private on {@code ActivityRecord}; used to pre-hide a task that is about to be launched. */
@@ -370,65 +365,12 @@ final class ServerHooks {
         restoring.remove(taskId);
         Log.i(TAG, "unhang task " + taskId + ": " + why);
         releaseHang(h, releaseDelayMs);
-        // ColorOS 17 reparents the task but not its windows: rebind once early and once after the animation.
-        handler.postDelayed(() -> repairWindowDisplays(taskId), 350);
-        handler.postDelayed(() -> repairWindowDisplays(taskId), releaseDelayMs + 500);
+        // No window rebind is scheduled here any more. See the "drop the window rebind" commit: a
+        // WindowState-wide pass never rebound a single window in three test sessions, because the windows
+        // InputDispatcher complains about ("in display 0, but it should belong to display 100xx") are
+        // dispatcher-side (ActivityRecordInputSink, SurfaceView, Embedded caption) and outside WindowState.
+        // The one caption window that did carry a stale id repaired itself within the transition.
         return true;
-    }
-
-    /**
-     * Windows that came back from the virtual display keep its id in {@code WindowState.mInputWindowHandle}:
-     * ColorOS 17's restore moves the task and the app window (which re-lays out and fixes itself) but not the
-     * WMS-owned caption, so InputDispatcher logs "window ... in display 0, but it should belong to display
-     * 10000" and drops every tap on the caption - the "fullscreen button does nothing" symptom. Going through
-     * the normal {@code onDisplayChanged} path repairs the input handle and the insets/IME targets with it.
-     */
-    private static void repairWindowDisplays(int taskId) {
-        // Minimized again before a queued repair ran: its windows now belong to a virtual display on
-        // purpose, so rebinding them would be wrong.
-        if (hung.containsKey(taskId)) return;
-        try {
-            Method forAll = forAllWindowsMethod();
-            Object root = rootWindowContainer();
-            synchronized (globalLock()) {
-                Object main = H.call(root, "getDefaultDisplay");
-                if (main == null) return;
-                ArrayList<Object> windows = new ArrayList<>();
-                Consumer<Object> sink = windows::add;
-                forAll.invoke(main, sink, true);
-                int fixed = 0;
-                for (Object w : windows) {
-                    Object handle = H.get(w, "mInputWindowHandle");
-                    int hd = handle == null ? Display.DEFAULT_DISPLAY : (int) H.call(handle, "getDisplayId");
-                    if ((int) H.call(w, "getDisplayId") == Display.DEFAULT_DISPLAY
-                            && hd == Display.DEFAULT_DISPLAY) continue;
-                    H.call(w, "onDisplayChanged", main);
-                    fixed++;
-                }
-                if (fixed > 0) {
-                    Log.i(TAG, "rebound " + fixed + " window(s) to the main display after task " + taskId);
-                    H.method(root.getClass(), "ensureActivitiesVisible", 0).invoke(root);
-                    // The flexible caption only receives touch while its task owns the focused window of
-                    // the display, so a rebind has to be followed by one recompute. Both calls are full
-                    // traversals and must stay off the common path, where nothing was rebound.
-                    H.method(root.getClass(), "updateFocusedWindowLocked", 2).invoke(root, 0, true);
-                }
-            }
-        } catch (Throwable t) {
-            Log.e(TAG, "window rebind for task " + taskId + " failed", t);
-        }
-    }
-
-    /** Resolved once and outside the WM lock: a reflection lookup must not extend the lock hold. */
-    private static Method forAllWindowsMethod() throws ReflectiveOperationException {
-        Method m = forAllWindows;
-        if (m == null) {
-            m = loader.loadClass("com.android.server.wm.WindowContainer")
-                    .getDeclaredMethod("forAllWindows", Consumer.class, boolean.class);
-            m.setAccessible(true);
-            forAllWindows = m;
-        }
-        return m;
     }
 
     /**
