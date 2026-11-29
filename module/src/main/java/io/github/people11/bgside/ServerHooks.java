@@ -4,6 +4,7 @@ import static io.github.people11.bgside.H.TAG;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
@@ -61,6 +62,13 @@ final class ServerHooks {
     /** uid -> number of tasks pinned at HANG_FPS. */
     private static final Map<Integer, Integer> fpsPins = new ConcurrentHashMap<>();
     /**
+     * uid of the top resumed activity when it is outside our displays, or -1. The override is per uid, so it
+     * also throttles the app's other activities (a Chrome Custom Tab opened inside another app): it is lifted
+     * while one of them is in front. Guarded by {@link #fpsLock}, together with {@link #fpsPins}.
+     */
+    private static int frontUid = -1;
+    private static final Object fpsLock = new Object();
+    /**
      * Resolved once, outside the WM lock: {@code forAllWindows} has two overloads with the same arity
      * (Consumer / ToBooleanFunction) so {@link H#method} would refuse it as ambiguous.
      */
@@ -106,6 +114,7 @@ final class ServerHooks {
             Class<?> infoManager = cl.loadClass("com.android.server.wm.OplusFlexibleInfoManager");
             Class<?> openAnimSpec = cl.loadClass("com.android.server.wm.FlexibleFloatHandleAnimationSpec");
             Class<?> starter = cl.loadClass("com.android.server.wm.ActivityStarter");
+            Class<?> atmsClass = cl.loadClass("com.android.server.wm.ActivityTaskManagerService");
             Class<?> supervisor = cl.loadClass("com.android.server.wm.ActivityTaskSupervisor");
             Class<?> tcn = cl.loadClass("com.android.server.wm.TaskChangeNotificationController");
             Class<?> keepAlive = cl.loadClass("com.android.server.wm.OplusMirageKeepAlivePolicy");
@@ -268,6 +277,19 @@ final class ServerHooks {
                     // Not a launch: the bubble was dismissed, so the task goes back hidden.
                     if (isTaskOnDisplay(id, h.display)) moveBack(id, false);
                 });
+                return false;
+            }, null));
+
+            // The frame rate override is per uid, so it also throttles the app's activities elsewhere (a Chrome
+            // Custom Tab opened from another app). Lift it while one of them is the top resumed activity.
+            step("lift cap when app in front elsewhere", () -> H.hook(atmsClass, "setLastResumedActivityUncheckLocked", a -> {
+                if (hung.isEmpty()) return false; // nothing pinned, nothing to lift
+                Object r = a.getReference(1);
+                if (r == null) return false;
+                Object task = H.get(r, "task");
+                ActivityInfo info = H.get(r, "info");
+                if (task == null || info == null || info.applicationInfo == null) return false;
+                setFront(isOurDisplay((int) H.call(task, "getDisplayId")) ? -1 : info.applicationInfo.uid);
                 return false;
             }, null));
 
@@ -498,13 +520,29 @@ final class ServerHooks {
     /** The override is per uid, so two hung tasks of the same app must not clobber each other. */
     private static void pinFps(int uid) {
         if (uid < 0) return;
-        if (fpsPins.merge(uid, 1, Integer::sum) == 1) sendFps(uid, HANG_FPS);
+        synchronized (fpsLock) {
+            if (uid == frontUid) frontUid = -1; // the task being minimized is no longer in front elsewhere
+            if (fpsPins.merge(uid, 1, Integer::sum) == 1) sendFps(uid, HANG_FPS);
+        }
     }
 
     private static void unpinFps(int uid) {
         if (uid < 0) return;
-        Integer left = fpsPins.compute(uid, (k, v) -> v == null || v <= 1 ? null : v - 1);
-        if (left == null) sendFps(uid, 0f);
+        synchronized (fpsLock) {
+            Integer left = fpsPins.compute(uid, (k, v) -> v == null || v <= 1 ? null : v - 1);
+            if (left == null) sendFps(uid, 0f);
+        }
+    }
+
+    /** A different activity of a pinned uid came to front (or left it): move the override to that side. */
+    private static void setFront(int uid) {
+        synchronized (fpsLock) {
+            int old = frontUid;
+            if (old == uid) return;
+            frontUid = uid;
+            if (fpsPins.containsKey(old)) sendFps(old, HANG_FPS); // back to the hang rate
+            if (fpsPins.containsKey(uid)) sendFps(uid, 0f);       // full rate, it is visible on the main screen
+        }
     }
 
     /** SurfaceFlinger's per-uid override backdoor; unlike GameManager's it survives a forced rate (1035). 0 = clear. */
