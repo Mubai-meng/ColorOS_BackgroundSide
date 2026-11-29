@@ -407,12 +407,6 @@ final class ServerHooks {
                     // traversals and must stay off the common path, where nothing was rebound.
                     H.method(root.getClass(), "updateFocusedWindowLocked", 2).invoke(root, 0, true);
                 }
-                // Observation only: on ColorOS 17 the restore transition owns the focus, so a miss here is
-                // expected and is what the log records. Do not act on it, the transition will finish.
-                int focus = focusedTaskId(main);
-                if (focus != taskId) {
-                    Log.d(TAG, "task " + taskId + " does not own the focus after restore (focused task " + focus + ")");
-                }
             }
         } catch (Throwable t) {
             Log.e(TAG, "window rebind for task " + taskId + " failed", t);
@@ -453,22 +447,10 @@ final class ServerHooks {
                     H.call(display, "removeTask", id);
                     dropped++;
                 }
-                if (dropped > 0) Log.i(TAG, "display " + displayId + ": dropped " + dropped + " task(s) that already left");
+                if (dropped > 0) Log.d(TAG, "display " + displayId + ": dropped " + dropped + " task(s) that already left");
             }
         } catch (Throwable t) {
             Log.e(TAG, "mirage task cleanup for display " + displayId + " failed", t);
-        }
-    }
-
-    /** @return the task id owning the main display's focused window, or -1. */
-    private static int focusedTaskId(Object mainDisplay) {
-        try {
-            Object window = H.call(H.call(mainDisplay, "getDisplayPolicy"), "getFocusedWindow");
-            if (window == null) return -1;
-            Object task = H.call(window, "getTask");
-            return task == null ? -1 : (int) H.get(task, "mTaskId");
-        } catch (Throwable t) {
-            return -1;
         }
     }
 
