@@ -140,7 +140,13 @@ final class ServerHooks {
                     // A task that is already hung cannot be minimized again, so this entry is a leftover
                     // from a task that died without notifyTaskRemoved. Left alone it would leak its display
                     // and make this task id un-hangable forever.
-                    if (!prev.moved) return false;
+                    if (!prev.moved) {
+                        // A previous minimize for this very task is still being prepared. Give up on this
+                        // one instead of touching the in-flight entry, but say so: without this line the
+                        // most likely "minimize did nothing" case leaves no trace at all.
+                        Log.w(TAG, "dropping duplicate minimize for task " + id + ", previous one still in flight");
+                        return false;
+                    }
                     Log.w(TAG, "dropping stale hang for task " + id + " on display " + prev.display);
                     hung.remove(id, prev);
                     releaseHang(prev);
